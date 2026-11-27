@@ -6,8 +6,13 @@
 
 import CryptoJS from 'crypto-js';
 
+import {
+  stripAdSegmentsByMediaProfile,
+  stripAdSegmentsFromM3U8,
+} from './ad-filter';
 import { inferHeightFromBitrate } from './hls-quality';
 import { StreamingTransmuxer, transmuxTSToMP4 } from './mp4-transmuxer';
+import type { DirectoryHandleLike } from './stream-saver-fallback';
 import { fetchMediaUrl } from './url-guard';
 import {
   type SegmentByteRange,
@@ -15,6 +20,7 @@ import {
   parseByteRange,
   readByteRangeResponse,
 } from './video-byte-range';
+import { probeSegmentProfileCacheFirst } from './video-cache';
 
 export type StreamSaverMode = 'disabled' | 'service-worker' | 'file-system';
 
@@ -134,6 +140,29 @@ export interface PreferredVariant {
   signal?: AbortSignal;
   /** Server-side parsing must also validate nested playlists and AES keys. */
   validateUrls?: boolean;
+  /**
+   * 浏览器侧直连播放列表失败（CORS / 反盗链 403 / DNS）时，允许改走同源
+   * `/api/m3u8?url=` 代理重试。
+   *
+   * 只能由客户端开启：服务端解析本身就跑在 `/api/m3u8` 后面，再回打代理
+   * 会形成自我递归。`validateUrls` 为 true 时一律忽略此开关。
+   */
+  allowProxyFallback?: boolean;
+  /**
+   * 解析前剔除广告分片（点播列表）。
+   *
+   * 预取器必须与播放器使用同一份过滤结果，否则预取器会按「含广告」的
+   * 时间轴记录 startTime/endTime，与 hls.js 的播放时间对不上。
+   */
+  dropAds?: boolean;
+  /**
+   * 去广告时额外探测分片媒体参数（画面宽高）。
+   *
+   * 采集站的 VIP 线路把广告重新编码后拼进正片，播放列表里没有任何结构
+   * 特征，只能读分片头部的 SPS 才能识别（见 `@/lib/ad-filter`）。
+   * 只能在浏览器侧开启：服务端解析不应额外拉取大量分片头。
+   */
+  probeMediaProfile?: boolean;
 }
 
 /** 从 `RESOLUTION=1920x1080` 中取出高度 */
@@ -234,6 +263,107 @@ function extractSubPlaylistUrl(
   return playlists[0].url;
 }
 
+/** 浏览器侧可用的播放列表代理地址；同源地址没必要绕代理，直接返回 null */
+function playlistProxyUrl(target: string): string | null {
+  if (typeof window === 'undefined') return null;
+  const origin = window.location?.origin;
+  if (!origin) return null;
+  try {
+    const parsed = new URL(target);
+    if (parsed.origin === origin) return null;
+    return `/api/m3u8?url=${encodeURIComponent(parsed.href)}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 拉取播放列表文本。
+ *
+ * 采集站的 m3u8 普遍带反盗链：浏览器直连会因为 `Origin` / `Referer` 被
+ * 403，且响应缺少 `Access-Control-Allow-Origin`，控制台只会留下一条
+ * "blocked by CORS policy"，预取队列随之直接报「播放列表解析失败」。
+ * 分片下载早就有同源代理兜底，播放列表没有，于是整条预热链路在这里断掉。
+ *
+ * 代理只作为传输通道：相对地址仍必须相对**原始播放列表地址**解析，
+ * 否则 `segment.ts` 会被解析到 MoonTV 自己的域名下。
+ */
+async function fetchPlaylistResponse(
+  target: string,
+  preferred?: PreferredVariant
+): Promise<{ response: Response; baseUrl: string }> {
+  const fetchDirect = () =>
+    preferred?.validateUrls
+      ? fetchMediaUrl(target, { signal: preferred.signal })
+      : fetch(target, { signal: preferred?.signal });
+
+  try {
+    const response = await fetchDirect();
+    if (!response.ok) {
+      throw new Error(`M3U8 request failed: ${response.status}`);
+    }
+    // Relative URIs are relative to the final URL after redirects.
+    return { response, baseUrl: response.url || target };
+  } catch (error) {
+    if (preferred?.signal?.aborted) throw error;
+    // 服务端解析（validateUrls）自身就跑在 /api/m3u8 后面，回打代理会自我递归
+    const proxy =
+      preferred?.allowProxyFallback && !preferred.validateUrls
+        ? playlistProxyUrl(target)
+        : null;
+    if (!proxy) throw error;
+
+    const response = await fetch(proxy, { signal: preferred?.signal });
+    if (!response.ok) {
+      const detail =
+        error instanceof Error && error.message
+          ? `（直连失败：${error.message}）`
+          : '';
+      throw new Error(`M3U8 request failed: ${response.status}${detail}`);
+    }
+    return { response, baseUrl: target };
+  }
+}
+
+async function fetchPlaylistText(
+  target: string,
+  preferred?: PreferredVariant
+): Promise<{ text: string; baseUrl: string }> {
+  const { response, baseUrl } = await fetchPlaylistResponse(target, preferred);
+  return { text: await response.text(), baseUrl };
+}
+
+/**
+ * 去广告的播放列表处理。
+ *
+ * 默认只做结构特征过滤；`probeMediaProfile` 打开时再加一层分片媒体参数
+ * 探测（读每个块首分片的前 4KB，按画面尺寸 + 帧率找出另一套编码的广告块）。
+ * 探测只允许在浏览器侧发生，且任何异常都要退回同步版本。
+ *
+ * 这里必须和播放器 Loader 用**同一个**探测函数（缓存优先）：预取器走网络、
+ * 播放器走缓存的话，遇到直连 403 的源就会出现「播放器删了广告、预取器没删」，
+ * 两边的分片时间轴相差一个广告时长。
+ */
+async function filterPlaylistAds(
+  playlistText: string,
+  baseUrl: string,
+  preferred: PreferredVariant
+): Promise<string> {
+  const canProbe =
+    preferred.probeMediaProfile === true &&
+    !preferred.validateUrls &&
+    typeof window !== 'undefined';
+  if (!canProbe) return stripAdSegmentsFromM3U8(playlistText);
+  try {
+    return await stripAdSegmentsByMediaProfile(playlistText, {
+      baseUrl,
+      probe: probeSegmentProfileCacheFirst,
+    });
+  } catch {
+    return stripAdSegmentsFromM3U8(playlistText);
+  }
+}
+
 /**
  * 解析M3U8文件（支持主播放列表自动解析）
  *
@@ -249,15 +379,14 @@ export async function parseM3U8(
     throw new Error('M3U8 解析层级过深，可能存在循环引用');
   }
 
-  const fetchPlaylist = (target: string) =>
-    preferred?.validateUrls
-      ? fetchMediaUrl(target, { signal: preferred.signal })
-      : fetch(target, { signal: preferred?.signal });
-  const response = await fetchPlaylist(url);
-  if (!response.ok) throw new Error(`M3U8 request failed: ${response.status}`);
-  // Relative URIs are relative to the final URL after redirects.
-  url = response.url || url;
-  const m3u8Str = await response.text();
+  const { text: playlistText, baseUrl } = await fetchPlaylistText(
+    url,
+    preferred
+  );
+  url = baseUrl;
+  const m3u8Str = preferred?.dropAds
+    ? await filterPlaylistAds(playlistText, baseUrl, preferred)
+    : playlistText;
 
   if (m3u8Str.substring(0, 7).toUpperCase() !== '#EXTM3U') {
     throw new Error('无效的 m3u8 链接');
@@ -354,11 +483,12 @@ export async function parseM3U8(
     task.aesConf.uri = uriMatch ? applyURL(uriMatch[1], url) : '';
     task.aesConf.iv = ivMatch ? ivMatch[1] : '';
 
-    // 获取 AES key
+    // 获取 AES key（与播放列表走同一套直连 + 代理兜底，否则预热会在 key 上 403）
     if (task.aesConf.uri) {
-      const keyResponse = await fetchPlaylist(task.aesConf.uri);
-      if (!keyResponse.ok)
-        throw new Error(`AES key request failed: ${keyResponse.status}`);
+      const { response: keyResponse } = await fetchPlaylistResponse(
+        task.aesConf.uri,
+        preferred
+      );
       const keyArrayBuffer = await keyResponse.arrayBuffer();
       task.aesConf.key = arrayBufferToWordArray(keyArrayBuffer);
     }
@@ -609,7 +739,8 @@ export async function downloadM3U8Video(
   streamMode: StreamSaverMode = 'disabled', // 边下边存模式
   maxRetries = 3, // 最大重试次数
   completeStreamRef?: { current: (() => Promise<void>) | null }, // 完成流函数引用（用于边下边存模式立即保存）
-  persistTaskId?: string // 任务ID：传入时启用断点续传持久化
+  persistTaskId?: string, // 任务ID：传入时启用断点续传持久化
+  directoryHandle?: DirectoryHandleLike // 已选中的保存文件夹：批量任务共用，无需再次弹窗
 ): Promise<void> {
   const { startSegment, endSegment } = task.rangeDownload;
   const totalSegments = endSegment - startSegment + 1;
@@ -652,15 +783,30 @@ export async function downloadM3U8Video(
         console.log('✅ 使用 Service Worker 流式下载');
       } else if (streamMode === 'file-system') {
         // 使用 File System Access API
-        const { createFileSystemWriteStream } = await import(
-          './stream-saver-fallback'
-        );
-        stream = await createFileSystemWriteStream(filename, estimatedSize);
-        if (stream) {
-          // eslint-disable-next-line no-console
-          console.log('✅ 使用文件系统直写');
+        const { createFileSystemWriteStream, createDirectoryFileWriteStream } =
+          await import('./stream-saver-fallback');
+
+        if (directoryHandle) {
+          // 批量下载：写入用户一次性选定的目录，后续任务无需再次要求手势
+          stream = await createDirectoryFileWriteStream(
+            directoryHandle,
+            filename
+          );
+          if (stream) {
+            // eslint-disable-next-line no-console
+            console.log('✅ 使用文件系统直写（批量保存目录）');
+          }
         } else {
-          throw new Error('用户取消了文件选择');
+          // 单任务：兼容旧的「另存为」交互
+          stream = await createFileSystemWriteStream(filename, estimatedSize);
+          if (stream) {
+            // eslint-disable-next-line no-console
+            console.log('✅ 使用文件系统直写');
+          }
+        }
+
+        if (!stream) {
+          throw new Error('未选择保存位置或保存被取消');
         }
       }
 
@@ -675,6 +821,11 @@ export async function downloadM3U8Video(
         }
       }
     } catch (error) {
+      if (streamMode === 'file-system') {
+        // 用户明确选择了「文件系统直写」，不能静默降级为内存下载，
+        // 否则批量任务会出现“显示直写、实际普通下载”的模式不一致。
+        throw error;
+      }
       // eslint-disable-next-line no-console
       console.error('创建流式写入器失败，降级为普通下载:', error);
       writer = null;
